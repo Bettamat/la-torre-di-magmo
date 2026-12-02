@@ -4,7 +4,7 @@
 
 **Un arcade in pixel art: scala la torre del vulcano, schiva i massi infuocati e conquista la Gemma di Fuoco!**
 
-### [▶️ GIOCA ORA NEL BROWSER](https://GITHUB_USER.github.io/la-torre-di-magmo/)
+### [▶️ GIOCA ORA NEL BROWSER](https://bettamat.github.io/la-torre-di-magmo/)
 
 <img src="img/title.png" alt="Schermata iniziale de La Torre di Magmo" width="512">
 

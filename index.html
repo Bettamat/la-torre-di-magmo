@@ -1,0 +1,867 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>La Torre di Magmo</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b0612;overflow:hidden;touch-action:none}
+  body{display:flex;align-items:center;justify-content:center;flex-direction:column}
+  body.touch{justify-content:flex-start;padding-top:8px;box-sizing:border-box}
+  #wrap{position:relative;box-shadow:0 0 60px rgba(255,90,20,.18)}
+  canvas{image-rendering:pixelated;image-rendering:crisp-edges;background:#120a1c;display:block}
+  #crt{position:absolute;inset:0;pointer-events:none;
+       background:repeating-linear-gradient(to bottom,rgba(0,0,0,.20) 0,rgba(0,0,0,.20) 1px,transparent 1px,transparent 3px),
+                  radial-gradient(ellipse at center,transparent 62%,rgba(0,0,0,.5) 100%)}
+  #wrap.nocrt #crt{display:none}
+  #touch{position:fixed;left:0;right:0;bottom:0;display:none;justify-content:space-between;align-items:flex-end;padding:14px;pointer-events:none}
+  .pad{display:grid;grid-template-columns:repeat(3,58px);grid-template-rows:repeat(2,58px);gap:6px;pointer-events:auto}
+  .btn{background:rgba(255,255,255,.10);border:2px solid rgba(255,160,90,.45);border-radius:12px;color:#ffd9b0;
+       font:bold 18px monospace;display:flex;align-items:center;justify-content:center;user-select:none;-webkit-user-select:none}
+  .btn.on{background:rgba(255,120,40,.35)}
+  .jump{width:90px;height:90px;border-radius:50%;pointer-events:auto}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="256" height="256"></canvas><div id="crt"></div></div>
+<div id="touch">
+  <div class="pad">
+    <div></div><div class="btn" data-k="up">▲</div><div></div>
+    <div class="btn" data-k="left">◀</div><div class="btn" data-k="down">▼</div><div class="btn" data-k="right">▶</div>
+  </div>
+  <div class="btn jump" data-k="jump">SALTA</div>
+</div>
+<script>
+'use strict';
+// =====================================================================
+//  LA TORRE DI MAGMO  -  arcade in pixel art (HTML5 Canvas + Web Audio)
+// =====================================================================
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const wrap = document.getElementById('wrap');
+ctx.imageSmoothingEnabled = false;
+const W = 256, H = 256;
+const isTouch = window.matchMedia && matchMedia('(pointer:coarse)').matches;
+const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+                set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
+
+function resize() {
+  const avH = innerHeight - (isTouch ? 170 : 0);
+  let s = Math.min(innerWidth / W, avH / H);
+  if (s >= 2) s = Math.floor(s);
+  cv.style.width = (W * s) + 'px';
+  cv.style.height = (H * s) + 'px';
+}
+addEventListener('resize', resize); resize();
+if (store.get('magmo_crt') === '0') wrap.classList.add('nocrt');
+
+// ================================================================ INPUT
+const keys = { left: 0, right: 0, up: 0, down: 0, jump: 0 };
+let jumpPressed = false, startPressed = false;
+const KM = { ArrowLeft:'left', KeyA:'left', ArrowRight:'right', KeyD:'right', ArrowUp:'up', KeyW:'up',
+             ArrowDown:'down', KeyS:'down', Space:'jump', KeyZ:'jump', KeyX:'jump' };
+addEventListener('keydown', e => {
+  ensureAudio();
+  const k = KM[e.code];
+  if (k) { if (k === 'jump' && !keys.jump) jumpPressed = true; keys[k] = 1; e.preventDefault(); }
+  if (e.code === 'Enter' || e.code === 'Space') startPressed = true;
+  if (e.code === 'KeyM') { muted = !muted; applyVolume(); }
+  if (e.code === 'KeyN') { musicOn = !musicOn; applyVolume(); store.set('magmo_music', musicOn ? '1' : '0'); }
+  if (e.code === 'KeyC') { wrap.classList.toggle('nocrt'); store.set('magmo_crt', wrap.classList.contains('nocrt') ? '0' : '1'); }
+  if ((e.code === 'KeyP' || e.code === 'Escape') && state === 'play') paused = !paused;
+});
+addEventListener('keyup', e => { const k = KM[e.code]; if (k) keys[k] = 0; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = 0; if (state === 'play') paused = true; });
+
+if (isTouch) { document.getElementById('touch').style.display = 'flex'; document.body.classList.add('touch'); resize(); }
+document.querySelectorAll('#touch .btn').forEach(b => {
+  const k = b.dataset.k;
+  const on = e => { e.preventDefault(); ensureAudio(); if (k === 'jump') { if (!keys.jump) jumpPressed = true; startPressed = true; }
+                    keys[k] = 1; b.classList.add('on'); if (paused) paused = false; };
+  const off = e => { e.preventDefault(); keys[k] = 0; b.classList.remove('on'); };
+  b.addEventListener('touchstart', on, { passive: false });
+  b.addEventListener('touchend', off); b.addEventListener('touchcancel', off);
+  b.addEventListener('mousedown', on); b.addEventListener('mouseup', off); b.addEventListener('mouseleave', off);
+});
+cv.addEventListener('pointerdown', () => { ensureAudio(); startPressed = true; if (paused) paused = false; });
+
+// ================================================================ AUDIO
+let actx = null, master = null, musicBus = null, sfxBus = null, noiseBuf = null;
+let muted = false, musicOn = store.get('magmo_music') !== '0';
+function ensureAudio() {
+  if (actx) { if (actx.state === 'suspended') actx.resume(); return true; }
+  try {
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    const comp = actx.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 4;
+    comp.connect(actx.destination);
+    master = actx.createGain(); master.connect(comp);
+    musicBus = actx.createGain(); musicBus.connect(master);
+    sfxBus = actx.createGain(); sfxBus.connect(master);
+    noiseBuf = actx.createBuffer(1, actx.sampleRate * .5, actx.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    applyVolume();
+    setInterval(() => Music.tick(), 25);
+    return true;
+  } catch (e) { return false; }
+}
+function applyVolume() { if (!actx) return; master.gain.value = muted ? 0 : 1; musicBus.gain.value = musicOn ? .5 : 0; }
+function tone(f, t, d, type, v, dest, slide = 0) {
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t);
+  if (slide) o.frequency.linearRampToValueAtTime(Math.max(20, f + slide), t + d);
+  g.gain.setValueAtTime(.0001, t); g.gain.linearRampToValueAtTime(v, t + .006); g.gain.exponentialRampToValueAtTime(.0001, t + d);
+  o.connect(g); g.connect(dest); o.start(t); o.stop(t + d + .03);
+}
+function noise(t, d, v, hp, dest) {
+  const s = actx.createBufferSource(); s.buffer = noiseBuf;
+  const f = actx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = hp;
+  const g = actx.createGain(); g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(.0001, t + d);
+  s.connect(f); f.connect(g); g.connect(dest); s.start(t); s.stop(t + d + .03);
+}
+const now = () => actx.currentTime;
+function beep(f, d, type = 'square', v = .07, slide = 0) { if (actx) tone(f, now(), d, type, v, sfxBus, slide); }
+function seq(notes, gap, d = .1, type = 'square', v = .07) { if (actx) notes.forEach((f, i) => tone(f, now() + i * gap / 1000, d, type, v, sfxBus)); }
+const SFX = {
+  jump:  () => beep(260, .14, 'square', .05, 340),
+  score: () => seq([880, 1320], 70, .08),
+  smash: () => { beep(140, .22, 'sawtooth', .09, -100); if (actx) noise(now(), .25, .3, 300, sfxBus); },
+  die:   () => seq([520, 450, 380, 310, 240, 170], 110, .12, 'triangle', .12),
+  win:   () => seq([523, 659, 784, 1046, 784, 1046, 1318], 110, .16),
+  step:  () => beep(95, .03, 'triangle', .03),
+  land:  () => { if (actx) noise(now(), .06, .08, 800, sfxBus); },
+  thrw:  () => { beep(70, .28, 'sawtooth', .08, -30); if (actx) noise(now(), .2, .15, 200, sfxBus); },
+  power: () => seq([392, 523, 659, 784, 1046], 55, .08),
+  ready: () => seq([392, 0, 392, 0, 784], 120, .12),
+};
+
+// ---------------------------------------------------------------- MUSICA (brani originali)
+// '-' pausa, '~' prolunga la nota precedente, batteria: k cassa, s rullante, h charleston
+const NOTE_IDX = { C:0, D:2, E:4, F:5, G:7, A:9, B:11 };
+function nf(n) { const m = /^([A-G])(#|b)?(\d)$/.exec(n); if (!m) return 0;
+  const i = NOTE_IDX[m[1]] + (m[2] === '#' ? 1 : m[2] === 'b' ? -1 : 0) + (+m[3] + 1) * 12; return 440 * Math.pow(2, (i - 69) / 12); }
+const sp = s => s.trim().split(/\s+/);
+const bassLine = (roots, pat) => roots.flatMap(r => pat.map(p => p === '-' || p === '~' ? p : r + p));
+const SONGS = {
+  title: { bpm: 96, tracks: [
+    { type: 'square', vol: .045, notes: sp(`
+      A4 ~ ~ B4 C5 ~ E5 ~   D5 ~ C5 ~ B4 ~ ~ ~   C5 ~ ~ D5 E5 ~ A5 ~   G#5 ~ ~ ~ E5 ~ ~ ~
+      F5 ~ E5 ~ D5 ~ C5 ~   D5 ~ C5 ~ B4 ~ A4 ~  B4 ~ C5 ~ D5 ~ B4 ~   A4 ~ ~ ~ - - - -`) },
+    { type: 'triangle', vol: .16, notes: bassLine(['A','F','A','E','D','F','E','A'], ['2','~','3','~','2','~','3','~']) },
+    { drum: true, notes: sp('k - - - s - - h').concat(sp('k - - k s - - -')) },
+  ]},
+  level: { bpm: 138, speedUp: 6, tracks: [
+    { type: 'square', vol: .05, notes: sp(`
+      A4 ~ C5 ~ E5 D5 C5 ~   F4 ~ A4 ~ C5 B4 A4 ~   G4 ~ B4 ~ D5 C5 B4 G4   E4 ~ G#4 ~ B4 ~ E5 ~
+      A4 C5 E5 A5 G5 E5 D5 C5   F5 ~ E5 ~ D5 ~ C5 ~   B4 ~ C5 D5 E5 ~ D5 C5   B4 ~ ~ ~ G#4 ~ - -`) },
+    { type: 'triangle', vol: .17, notes: bassLine(['A','F','G','E','A','F','G','E'], ['2','3','2','3','2','3','2','3']) },
+    { type: 'square', vol: .018, notes: sp(`
+      - - E5 - - - E5 -   - - C5 - - - C5 -   - - D5 - - - D5 -   - - B4 - - - B4 -`) },
+    { drum: true, notes: sp('k h s h k k s h') },
+  ]},
+  hammer: { bpm: 176, tracks: [
+    { type: 'square', vol: .05, notes: sp(`
+      E5 G5 B5 G5 E5 G5 B5 G5   C5 E5 A5 E5 C5 E5 A5 E5   D5 F#5 A5 F#5 D5 F#5 A5 F#5   B4 D#5 F#5 B5 F#5 D#5 B4 ~`) },
+    { type: 'triangle', vol: .17, notes: bassLine(['E','A','D','B'], ['2','2','3','2','2','2','3','2']) },
+    { drum: true, notes: sp('k h k h s h k s') },
+  ]},
+};
+const Music = {
+  name: null, song: null, step: 0, next: 0, pos: {},
+  want(name) {
+    if (name === this.name) return;
+    if (this.name) this.pos[this.name] = this.step;
+    this.name = name; this.song = name ? SONGS[name] : null;
+    this.step = this.pos[name] || 0;
+    if (actx) this.next = now() + .06;
+  },
+  drum(ev, t) {
+    if (ev === 'k') tone(150, t, .14, 'sine', .55, musicBus, -110);
+    else if (ev === 's') noise(t, .13, .28, 1500, musicBus);
+    else if (ev === 'h') noise(t, .03, .09, 7000, musicBus);
+  },
+  tick() {
+    if (!actx || !this.song) return;
+    const s = this.song, dur = 60 / (s.bpm + (s.speedUp ? (level - 1) * s.speedUp : 0)) / 2;
+    if (this.next < now()) this.next = now() + .05;
+    while (this.next < now() + .15) {
+      const t = this.next, k = this.step;
+      for (const tr of s.tracks) {
+        const ns = tr.notes, ev = ns[k % ns.length];
+        if (!ev || ev === '-' || ev === '~') continue;
+        if (tr.drum) { this.drum(ev, t); continue; }
+        let n = 1; while (n < 16 && ns[(k + n) % ns.length] === '~') n++;
+        tone(nf(ev), t, dur * n * .95, tr.type, tr.vol, musicBus);
+      }
+      this.next += dur; this.step++;
+    }
+  },
+};
+
+// ================================================================ FONT PIXEL 3x5
+const FONT = {
+  A:'010101111101101',B:'110101110101110',C:'011100100100011',D:'110101101101110',E:'111100110100111',
+  F:'111100110100100',G:'011100101101011',H:'101101111101101',I:'111010010010111',J:'001001001101010',
+  K:'101101110101101',L:'100100100100111',M:'111111101101101',N:'110101101101101',O:'010101101101010',
+  P:'110101110100100',Q:'010101101110011',R:'110101110101101',S:'011100010001110',T:'111010010010010',
+  U:'101101101101111',V:'101101101101010',W:'101101111111101',X:'101101010101101',Y:'101101010010010',
+  Z:'111001010100111','0':'111101101101111','1':'010110010010111','2':'110001010100111','3':'110001010001110',
+  '4':'101101111001001','5':'111100110001110','6':'011100110101010','7':'111001010010010','8':'010101010101010',
+  '9':'010101011001110',':':'000010000010000','!':'010010010000010','.':'000000000000010','-':'000000111000000',
+  '/':'001001010100100','+':'000010111010000','?':'110001010000010'
+};
+// col può essere un colore o un array di 5 colori (uno per riga del glifo: sfumatura)
+const WIDE = { M: '1000111011101011000110001', W: '1000110001101011101110001' }; // glifi larghi 5
+const gw = c => WIDE[c] ? 5 : 3;
+function txt(s, x, y, col, sc = 1, align = 'left') {
+  s = String(s).toUpperCase();
+  let w = -sc; for (const c of s) w += (gw(c) + 1) * sc;
+  if (align === 'center') x = Math.round(x - w / 2); else if (align === 'right') x -= w;
+  const grad = Array.isArray(col); if (!grad) ctx.fillStyle = col;
+  let cx = x;
+  for (const c of s) {
+    const g = WIDE[c] || FONT[c], cw = gw(c);
+    if (g) for (let k = 0; k < cw * 5; k++) if (g[k] === '1') {
+      const row = (k / cw) | 0; if (grad) ctx.fillStyle = col[row];
+      ctx.fillRect(cx + (k % cw) * sc, y + row * sc, sc, sc);
+    }
+    cx += (cw + 1) * sc;
+  }
+}
+function txtS(s, x, y, col, sc = 1, align = 'left', sh = '#2a0f18') { txt(s, x + sc, y + sc, sh, sc, align); txt(s, x, y, col, sc, align); }
+function txtO(s, x, y, col, sc, align, out = '#1a0610') { // con contorno
+  for (const [dx, dy] of [[-1,0],[1,0],[0,-1],[0,1],[2,2],[1,2],[2,1]]) txt(s, x + dx, y + dy, out, sc, align);
+  txt(s, x, y, col, sc, align);
+}
+const FIRE_GRAD = ['#fff3a0', '#ffd23f', '#ff9a2a', '#ff5a1a', '#c2361f'];
+const ICE_GRAD  = ['#e6fdff', '#9ff4ff', '#5af0ff', '#2fb8e8', '#2a7fc6'];
+
+// ================================================================ SPRITE
+function mk(rows, pal) {
+  const w = Math.max(...rows.map(r => r.length)), h = rows.length;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d');
+  rows.forEach((r, j) => { for (let i = 0; i < r.length; i++) { const ch = r[i]; if (ch !== '.' && pal[ch]) { g.fillStyle = pal[ch]; g.fillRect(i, j, 1, 1); } } });
+  return c;
+}
+function spr(img, x, y, flip) {
+  x = Math.round(x); y = Math.round(y);
+  if (flip) { ctx.save(); ctx.translate(x + img.width, y); ctx.scale(-1, 1); ctx.drawImage(img, 0, 0); ctx.restore(); }
+  else ctx.drawImage(img, x, y);
+}
+function glowSpr(r, col) {
+  const c = document.createElement('canvas'); c.width = c.height = r * 2; const g = c.getContext('2d');
+  const gr = g.createRadialGradient(r, r, 0, r, r, r); gr.addColorStop(0, col); gr.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, r * 2, r * 2); return c;
+}
+const GLOW_O = glowSpr(14, 'rgba(255,110,30,.55)'), GLOW_BIG = glowSpr(40, 'rgba(255,80,20,.45)');
+const GLOW_C = glowSpr(22, 'rgba(90,240,255,.55)'), GLOW_Y = glowSpr(12, 'rgba(255,220,80,.7)');
+function glow(img, x, y, a = 1) { ctx.globalAlpha = Math.max(0, Math.min(1, a)); ctx.drawImage(img, Math.round(x - img.width / 2), Math.round(y - img.height / 2)); ctx.globalAlpha = 1; }
+
+const PIP_PAL = { h:'#ffd23f', l:'#fffbe0', s:'#f2b38a', e:'#2a1a2e', r:'#e8473b', b:'#3a6df0', k:'#5a3220' };
+const PIP_TOP = ["...hhhh...","..hhhhhhl.",".hhhhhhhhh","...sssss..","...sssess.","...sssss.."];
+const PIP = {
+  stand: mk([...PIP_TOP,"..rrbbrr..",".srrbbrrs.",".s.bbbb.s.","...bbbb...","...bb.bb..","...bb.bb..","..kkk.kkk.","..kkk.kkk."], PIP_PAL),
+  walkA: mk([...PIP_TOP,"..rrbbrr..",".srrbbrrs.",".s.bbbb.s.","...bbbb...","..bb..bb..",".bb....bb.","kkk....kkk","kk......kk"], PIP_PAL),
+  walkB: mk([...PIP_TOP,"..rrbbrr..",".srrbbrrs.",".s.bbbb.s.","...bbbb...","...bbbb...","...bbbb...","...kkkk...","...kkkk..."], PIP_PAL),
+  jump:  mk([...PIP_TOP,".s.rbbr.s.",".srrbbrrs.","...bbbb...","...bbbb...","..bb..bb..",".bb....bb.",".kk....kk.",".........."], PIP_PAL),
+  climb: mk(["...hhhh...","..hhhhhh..","..hhhhhh..","s..ssss..s","s..ssss..s","srrrrrrrrs",".rrrbbrrr.","..rrbbrr..","...bbbb...","...bbbb...","...bb.bb..","...bb.bb..","...kk.kk..","...kk.kk.."], PIP_PAL),
+};
+const LIFE_ICON = mk([".hhh.","hhhhl","hhhhh",".sss."], PIP_PAL);
+const PICK = mk([".gggggg.","gg.nn.gg","g..nn..g","...nn...","...nn...","...nn...","...nn...","...nn..."], { g:'#d8e0f0', n:'#9a6430' });
+
+const MAGMO_ROWS = [
+  "....dddddddddddd....",
+  "...dGGGGggggggggd...",
+  "..dGGggggggggggggd..",
+  "..dGggggggggggggod..",
+  ".dGgyyyggggggyyyggd.",
+  ".dggyyyggggggyyyggd.",
+  ".dgggggggoggggggggd.",
+  ".dggoggrrrrrrggoggd.",
+  ".dgggggroooorgggggd.",
+  "..dggggrrrrrrggggd..",
+  ".ddGggggggggggggGdd.",
+  "dGGgggogggggggogggGd",
+  "dGgggggooggoogggggGd",
+  "dGggggggoooogggggggd",
+  "dggggggggggggggggggd",
+  ".dggggggggggggggggd.",
+  "..dgggggd..dgggggd..",
+  "..dgggggd..dgggggd..",
+  ".dGGGGGGd..dGGGGGGd.",
+  ".dddddddd..dddddddd."
+];
+const MAGMO = mk(MAGMO_ROWS, { d:'#2a1d33', g:'#5e4a63', G:'#8a7590', o:'#ff6a1a', y:'#ffe14a', r:'#c2361f' });
+const MAGMO_LAVA = [], MAGMO_EYES = [];
+MAGMO_ROWS.forEach((r, j) => [...r].forEach((c, i) => { if (c === 'o') MAGMO_LAVA.push([i, j]); if (c === 'y') MAGMO_EYES.push([i, j]); }));
+
+const FIRE_PAL = { o:'#ff5a1f', y:'#ffd23f', e:'#2a1a2e' };
+const FIRE = [
+  mk(["....o...","...oo.o.","..oyyoo.",".oyyyyo.",".oyeyeyo",".oyyyyyo","..oyyyo.","...ooo.."], FIRE_PAL),
+  mk(["...o....",".o.oo...","..ooyyo.",".oyyyyo.",".oyeyeyo",".oyyyyyo","..oyyyo.","...ooo.."], FIRE_PAL),
+];
+
+// Massi: 8 fotogrammi di rotazione (la crepa di lava ruota, la luce resta ferma)
+const BOULD = [];
+for (let f = 0; f < 8; f++) {
+  const c = document.createElement('canvas'); c.width = c.height = 10; const g = c.getContext('2d');
+  const a = f * Math.PI / 8;
+  for (let j = 0; j < 10; j++) for (let i = 0; i < 10; i++) {
+    const dx = i - 4.5, dy = j - 4.5, d = Math.hypot(dx, dy);
+    if (d > 4.9) continue;
+    let col = d > 4.1 ? '#3a2420' : (dx + dy < -3 ? '#b08a6a' : (dx + dy > 3 ? '#5a3a30' : '#7a5240'));
+    if (Math.abs(dx * Math.sin(a) - dy * Math.cos(a)) < .7 && d < 3.6) col = d < 2 ? '#ffd060' : '#ff5a1a';
+    g.fillStyle = col; g.fillRect(i, j, 1, 1);
+  }
+  BOULD.push(c);
+}
+
+// ================================================================ LIVELLO
+// Piattaforme inclinate: (x1,y1) -> (x2,y2), y = superficie su cui si cammina
+const PL = [
+  { x1: 0,   y1: 246, x2: 256, y2: 241 }, // 0 terra
+  { x1: 24,  y1: 208, x2: 256, y2: 198 }, // 1
+  { x1: 0,   y1: 158, x2: 232, y2: 168 }, // 2
+  { x1: 24,  y1: 128, x2: 256, y2: 118 }, // 3
+  { x1: 0,   y1: 78,  x2: 232, y2: 88  }, // 4
+  { x1: 8,   y1: 52,  x2: 104, y2: 52  }, // 5 sporgenza di Magmo
+  { x1: 136, y1: 36,  x2: 192, y2: 36  }, // 6 traguardo (Gemma)
+];
+const surf = (p, x) => p.y1 + (p.y2 - p.y1) * (x - p.x1) / (p.x2 - p.x1);
+const inR = (p, x) => x >= p.x1 && x <= p.x2;
+const downhill = i => { const p = PL[i]; return p.y2 > p.y1 ? 1 : p.y2 < p.y1 ? -1 : 1; };
+const LD = [[200,0,1],[90,0,1],[44,1,2],[128,1,2],[210,2,3],[100,2,3],[56,3,4],[150,3,4],[172,4,6]]
+  .map(([x, lo, up]) => ({ x, lo, up, top: surf(PL[up], x), bot: surf(PL[lo], x) }));
+
+// --- Sfondo (cielo + vulcano), disegnato una volta
+const BG = document.createElement('canvas'); BG.width = W; BG.height = H;
+const LAVA_PATHS = [];
+(function buildBG() {
+  const g = BG.getContext('2d');
+  const gr = g.createLinearGradient(0, 0, 0, H);
+  gr.addColorStop(0, '#0b0616'); gr.addColorStop(.45, '#1c0c26'); gr.addColorStop(.8, '#3a1220'); gr.addColorStop(1, '#5a1a14');
+  g.fillStyle = gr; g.fillRect(0, 0, W, H);
+  let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 80; i++) { g.fillStyle = rnd() > .85 ? '#ffe9b0' : rnd() > .5 ? '#5b4a7a' : '#3a2f55'; g.fillRect((rnd() * W) | 0, 18 + (rnd() * 120) | 0, 1, 1); }
+  // nuvole di fumo
+  g.fillStyle = 'rgba(60,30,70,.35)';
+  for (let i = 0; i < 9; i++) { const x = rnd() * W, y = 30 + rnd() * 50, r = 8 + rnd() * 14; g.beginPath(); g.ellipse(x, y, r * 1.8, r * .6, 0, 0, 7); g.fill(); }
+  // vulcano lontano (due toni)
+  g.fillStyle = '#1a0b20';
+  g.beginPath(); g.moveTo(0, H); g.lineTo(30, 190); g.lineTo(88, 120); g.lineTo(104, 104); g.lineTo(152, 104);
+  g.lineTo(168, 120); g.lineTo(226, 190); g.lineTo(256, 205); g.lineTo(256, H); g.fill();
+  g.fillStyle = '#22102a';
+  g.beginPath(); g.moveTo(128, 104); g.lineTo(152, 104); g.lineTo(168, 120); g.lineTo(226, 190); g.lineTo(256, 205); g.lineTo(256, H); g.lineTo(150, H); g.fill();
+  g.fillStyle = '#7a2414'; g.fillRect(106, 103, 44, 2);
+  // percorsi dei fiumi di lava (animati a runtime)
+  const mkPath = pts => { const out = []; for (let s = 0; s < pts.length - 1; s++) { const [x1, y1] = pts[s], [x2, y2] = pts[s + 1];
+    for (let y = y1; y < y2; y++) out.push([Math.round(x1 + (x2 - x1) * (y - y1) / (y2 - y1) + Math.sin(y * .4) * .8), y]); } return out; };
+  LAVA_PATHS.push(mkPath([[110, 105], [94, 124], [72, 150], [50, 178], [34, 205]]));
+  LAVA_PATHS.push(mkPath([[146, 105], [160, 124], [186, 154], [212, 184], [232, 205]]));
+})();
+
+// --- Struttura (scale + travi), disegnata una volta
+const STRUCT = document.createElement('canvas'); STRUCT.width = W; STRUCT.height = H;
+(function buildStruct() {
+  const g = STRUCT.getContext('2d');
+  for (const L of LD) {
+    const h = L.bot - L.top;
+    g.fillStyle = '#9be7ff'; g.fillRect(L.x - 4, L.top, 1, h); g.fillRect(L.x + 3, L.top, 1, h);
+    g.fillStyle = '#2f8fbf'; g.fillRect(L.x - 3, L.top, 1, h); g.fillRect(L.x + 4, L.top, 1, h);
+    for (let y = L.bot - 3; y > L.top; y -= 4) { g.fillStyle = '#62d2ff'; g.fillRect(L.x - 3, Math.round(y), 6, 1); g.fillStyle = '#1d5a7a'; g.fillRect(L.x - 3, Math.round(y) + 1, 6, 1); }
+  }
+  PL.forEach((p, i) => {
+    const gold = i === 6;
+    for (let x = p.x1; x < p.x2; x += 8) {
+      const w = Math.min(8, p.x2 - x), y = Math.round(surf(p, x + w / 2));
+      g.fillStyle = 'rgba(0,0,0,.35)'; g.fillRect(x, y + 8, w, 2);
+      g.fillStyle = gold ? '#8a6a10' : '#7e2a22'; g.fillRect(x, y, w, 8);
+      g.fillStyle = gold ? '#fff2a0' : '#ffc070'; g.fillRect(x, y, w, 1);
+      g.fillStyle = gold ? '#ffe066' : '#ff9a4a'; g.fillRect(x, y + 1, w, 1);
+      g.fillStyle = gold ? '#d4a017' : '#c9482e'; g.fillRect(x, y + 6, w, 1);
+      for (let k = 0; k < 4; k++) { if (k < w) g.fillRect(x + k, y + 2 + k, 1, 1); if (7 - k < w) g.fillRect(x + 7 - k, y + 2 + k, 1, 1); }
+      g.fillStyle = gold ? '#fff2a0' : '#ffb060'; if (w === 8) g.fillRect(x + 3, y + 3, 2, 1);
+      g.fillStyle = '#3a1018'; g.fillRect(x, y + 7, w, 1);
+    }
+  });
+})();
+
+// ================================================================ STATO DI GIOCO
+let state = 'title', st = 0, paused = false, frameN = 0, shake = 0, flash = 0, hitstop = 0;
+let score = 0, hi = +store.get('magmo_hi') || 0, lives = 3, level = 1, bonus = 5000, bonusTick = 0, extraGiven = false;
+function saveHi() { if (score > hi) { hi = score; store.set('magmo_hi', hi); } }
+
+const P = {}; const M = { t: 0, ph: 'idle', blink: 0 };
+let BS = [], FS = [], PARTS = [], POPS = [], ITEMS = [];
+const EMBERS = Array.from({ length: 34 }, () => ({ x: Math.random() * W, y: Math.random() * H, s: .15 + Math.random() * .35, w: Math.random() * 6 }));
+
+const bSpeed = () => Math.min(1.9, 1.0 + (level - 1) * .15);
+const throwGap = () => Math.max(45, 140 - level * 15) + Math.random() * 70;
+
+function resetRound() {
+  BS = []; FS = []; PARTS = []; Music.pos = {};
+  Object.assign(P, { x: 236, y: surf(PL[0], 236), plat: 0, st: 'ground', vx: 0, vy: 0, jvx: 0, face: -1, anim: 0, hammer: 0, peak: 0, L: null });
+  ITEMS = [{ x: 160, plat: 1 }, { x: 180, plat: 3 }].map(o => ({ x: o.x, y: surf(PL[o.plat], o.x) - 22, taken: false }));
+  M.t = 50; M.ph = 'idle';
+  bonus = Math.min(8000, 5000 + (level - 1) * 500); bonusTick = 0;
+  state = 'ready'; st = 110; SFX.ready();
+}
+function newGame() { score = 0; lives = 3; level = 1; extraGiven = false; paused = false; resetRound(); }
+
+function addScore(n, x, y) {
+  score += n; POPS.push({ x, y, t: 50, s: '' + n });
+  if (!extraGiven && score >= 10000) { extraGiven = true; lives++; SFX.power(); POPS.push({ x: P.x, y: P.y - 26, t: 90, s: '1UP' }); }
+}
+function part(x, y, vx, vy, life, col, sz = 1, grav = .08) { PARTS.push({ x, y, vx, vy, life, max: life, col, sz, g: grav }); }
+function burst(x, y, col, n, sz = 1) { for (let i = 0; i < n; i++) part(x, y, (Math.random() - .5) * 2.6, -Math.random() * 2.4, 25 + Math.random() * 15, col, sz); }
+function dust(x, y, n) { for (let i = 0; i < n; i++) part(x + (Math.random() - .5) * 6, y - 1, (Math.random() - .5) * .8, -Math.random() * .4, 16 + Math.random() * 8, Math.random() < .5 ? '#a08a96' : '#6e5a70', 1, -.005); }
+function die() { if (state !== 'play' || GOD) return; state = 'dying'; st = 140; P.hammer = 0; shake = 8; flash = 6; hitstop = 16; SFX.die(); }
+
+// ================================================================ MAGMO
+function updMagmo() {
+  M.t--;
+  if (M.ph === 'idle' && M.t <= 0) { if (BS.length >= 10) M.t = 20; else { M.ph = 'lift'; M.t = 28; } }
+  else if (M.ph === 'lift' && M.t <= 0) {
+    BS.push({ x: 46, y: 52, plat: 5, dir: 1, st: 'roll', rot: 0, vx: 0, vy: 0, from: 5, jumped: false });
+    SFX.thrw(); shake = Math.max(shake, 3); dust(30, 52, 6); M.ph = 'throw'; M.t = 18;
+  } else if (M.ph === 'throw' && M.t <= 0) { M.ph = 'idle'; M.t = throwGap(); }
+}
+
+// ================================================================ GIOCATORE
+function clampX() { const lo = (P.plat === 0 && P.y > 220) ? 22 : 6; P.x = Math.max(lo, Math.min(250, P.x)); }
+function updPlayer() {
+  if (P.hammer > 0) P.hammer--;
+  if (P.st === 'ladder') {
+    const L = P.L;
+    if (keys.up) P.y -= .8; else if (keys.down) P.y += .8;
+    if (keys.up || keys.down) P.anim += .12;
+    if (P.y <= L.top) { P.y = L.top; P.st = 'ground'; P.plat = L.up; }
+    else if (P.y >= L.bot) { P.y = L.bot; P.st = 'ground'; P.plat = L.lo; }
+    return;
+  }
+  if (P.st === 'ground') {
+    const dx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+    P.vx = dx * 1.05; if (dx) P.face = dx;
+    if (P.hammer <= 0 && (keys.up || keys.down)) {
+      for (const L of LD) if (Math.abs(P.x - L.x) <= 4) {
+        if (keys.up && P.plat === L.lo) { P.st = 'ladder'; P.L = L; P.x = L.x; P.y -= .8; return; }
+        if (keys.down && P.plat === L.up) { P.st = 'ladder'; P.L = L; P.x = L.x; P.y += .8; return; }
+      }
+    }
+    if (jumpPressed) { P.st = 'air'; P.vy = -2.45; P.jvx = P.vx; P.peak = P.y; SFX.jump(); dust(P.x, P.y, 3); }
+    else {
+      P.x += P.vx; clampX();
+      const p = PL[P.plat];
+      if (!inR(p, P.x)) { P.st = 'air'; P.vy = 0; P.jvx = P.vx * .6; P.peak = P.y; }
+      else { P.y = surf(p, P.x); if (dx) { P.anim += .13; if (frameN % 12 === 0) { SFX.step(); dust(P.x - dx * 3, P.y, 1); } } }
+    }
+  }
+  if (P.st === 'air') {
+    const py = P.y;
+    P.x += P.jvx; clampX();
+    P.vy = Math.min(P.vy + .18, 4); P.y += P.vy;
+    if (P.y < P.peak) P.peak = P.y;
+    if (P.vy > 0) for (let i = 0; i < PL.length; i++) {
+      const p = PL[i]; if (!inR(p, P.x)) continue;
+      const s = surf(p, P.x);
+      if (py <= s + 2 && P.y >= s) {
+        P.y = s; P.st = 'ground'; P.plat = i; P.vy = 0; dust(P.x, P.y, 4); SFX.land();
+        if (s - P.peak > 40) die(); // caduta troppo alta
+        break;
+      }
+    }
+    if (P.y > H + 10) die();
+  }
+}
+
+// ================================================================ MASSI
+function updBoulders() {
+  const sp = bSpeed();
+  for (const b of BS) {
+    if ((frameN + (b.x | 0)) % 9 === 0) part(b.x, b.y - 5, -b.dir * .3, -.3, 18, Math.random() < .5 ? '#ff7a1a' : '#ffd23f', 1, -.02);
+    if (b.st === 'roll') {
+      const p = PL[b.plat], px = b.x;
+      b.x += b.dir * sp; b.rot += b.dir * sp * .12;
+      if (b.plat !== 5) for (const L of LD) {
+        if (L.up === b.plat && (px - L.x) * (b.x - L.x) <= 0) {
+          const ch = .18 + Math.min(.2, level * .03) + (P.y > b.y + 10 ? .15 : 0);
+          if (Math.random() < ch) { b.st = 'lad'; b.x = L.x; b.L = L; break; }
+        }
+      }
+      if (b.st === 'roll') {
+        if (!inR(p, b.x)) { b.st = 'fall'; b.vy = 0; b.vx = b.dir * .7; b.from = b.plat; }
+        else b.y = surf(p, b.x);
+      }
+      if (b.plat === 0 && b.x < 16) {   // finisce nel calderone di lava
+        b.dead = true; burst(10, 230, '#ff7a1a', 10); burst(10, 230, '#ffd23f', 6);
+        if (FS.length < Math.min(3, level) && Math.random() < .45) FS.push({ x: 10, y: 226, st: 'spawn', vy: -2.2, dir: 1, plat: 0, anim: 0, cd: 30 });
+      }
+    } else if (b.st === 'lad') {
+      b.y += 1.1; b.rot += .1;
+      if (b.y >= b.L.bot) { b.y = b.L.bot; b.plat = b.L.lo; b.st = 'roll'; b.dir = downhill(b.plat); b.jumped = false; }
+    } else {
+      const py = b.y;
+      b.x += b.vx; b.vy += .15; b.y += b.vy;
+      for (let i = 0; i < PL.length; i++) {
+        if (i === b.from || i === 6 || !inR(PL[i], b.x)) continue;
+        const s = surf(PL[i], b.x);
+        if (py <= s + 1 && b.y >= s) { b.y = s; b.plat = i; b.st = 'roll'; b.dir = downhill(i); b.jumped = false; dust(b.x, s, 5); shake = Math.max(shake, 1.5); break; }
+      }
+      if (b.y > H + 20) b.dead = true;
+    }
+  }
+  BS = BS.filter(b => !b.dead);
+}
+
+// ================================================================ SPIRITI DI FUOCO
+function updFires() {
+  const spd = .42 + .05 * level;
+  for (const f of FS) {
+    f.anim += .12;
+    if (frameN % 7 === 0) part(f.x + (Math.random() - .5) * 4, f.y - 7, 0, -.4, 14, '#ffb03a', 1, -.01);
+    if (f.st === 'spawn') {
+      f.x += .6; f.vy += .15; f.y += f.vy;
+      const s = surf(PL[0], f.x);
+      if (f.vy > 0 && f.y >= s) { f.y = s; f.st = 'walk'; f.plat = 0; f.dir = 1; }
+    } else if (f.st === 'walk') {
+      f.cd--; f.x += f.dir * spd;
+      const p = PL[f.plat];
+      if (f.x < p.x1 + 4 || f.x > p.x2 - 4 || (f.plat === 0 && f.x < 22) || f.x < 6 || f.x > 250) { f.dir *= -1; f.x += f.dir * spd * 2; }
+      if (Math.random() < .004) f.dir *= -1;
+      f.y = surf(p, f.x);
+      if (f.cd <= 0) for (const L of LD) {
+        if (L.up === 6 || Math.abs(f.x - L.x) >= .7) continue;
+        const wantUp = P.y < f.y - 8;
+        if (L.lo === f.plat && Math.random() < (wantUp ? .6 : .25)) { f.st = 'lad'; f.L = L; f.ld = -1; f.x = L.x; break; }
+        if (L.up === f.plat && Math.random() < (wantUp ? .1 : .35)) { f.st = 'lad'; f.L = L; f.ld = 1; f.x = L.x; break; }
+        f.cd = 20;
+      }
+    } else {
+      f.y += f.ld * .45;
+      if (f.ld < 0 && f.y <= f.L.top) { f.y = f.L.top; f.plat = f.L.up; f.st = 'walk'; f.cd = 40; }
+      else if (f.ld > 0 && f.y >= f.L.bot) { f.y = f.L.bot; f.plat = f.L.lo; f.st = 'walk'; f.cd = 40; }
+    }
+  }
+  FS = FS.filter(f => !f.dead);
+}
+
+// ================================================================ COLLISIONI
+function checkHits() {
+  const px = P.x, py = P.y - 7, armed = P.hammer > 0 && P.st !== 'ladder', hx = px + P.face * 5;
+  for (const b of BS) {
+    if (b.dead) continue;
+    const bx = b.x, by = b.y - 5;
+    if (armed && Math.abs(bx - hx) < 11 && Math.abs(by - (py - 2)) < 13) {
+      b.dead = true; burst(bx, by, '#c9a27a', 10, 2); burst(bx, by, '#ff7a1a', 8); addScore(300, bx, by - 8);
+      SFX.smash(); hitstop = 4; shake = Math.max(shake, 4); continue;
+    }
+    if (Math.abs(bx - px) < 7 && Math.abs(by - py) < 10) { die(); return; }
+    if (P.st === 'air' && !b.jumped && b.st === 'roll' && Math.abs(bx - px) < 4 && b.y > P.y + 2 && b.y - P.y < 30) {
+      b.jumped = true; addScore(100, px, P.y - 20); SFX.score();
+    }
+  }
+  for (const f of FS) {
+    const fx = f.x, fy = f.y - 4;
+    if (armed && Math.abs(fx - hx) < 11 && Math.abs(fy - (py - 2)) < 13) {
+      f.dead = true; burst(fx, fy, '#ffb03a', 14); burst(fx, fy, '#fff3a0', 6); addScore(500, fx, fy - 8);
+      SFX.smash(); hitstop = 4; shake = Math.max(shake, 4); continue;
+    }
+    if (Math.abs(fx - px) < 6 && Math.abs(fy - py) < 10) { die(); return; }
+  }
+  for (const it of ITEMS) {
+    if (it.taken) continue;
+    if (Math.abs(P.x - it.x) < 7 && P.y - 14 < it.y + 6 && P.y > it.y) {
+      it.taken = true; P.hammer = 600; SFX.power(); addScore(100, it.x, it.y - 6); burst(it.x, it.y + 4, '#d8e0f0', 10); flash = 2;
+    }
+  }
+}
+
+// ================================================================ CICLO LOGICO (60 tick/s)
+function desiredSong() {
+  if (state === 'title') return 'title';
+  if (state === 'play' && !paused) return P.hammer > 0 ? 'hammer' : 'level';
+  return null;
+}
+function step() {
+  frameN++;
+  Music.want(desiredSong());
+  if (flash > 0) flash--;
+  if (hitstop > 0) { hitstop--; jumpPressed = false; startPressed = false; return; }
+
+  for (const e of EMBERS) { e.y -= e.s; e.x += Math.sin((frameN + e.w * 40) * .02) * .15; if (e.y < 18) { e.y = H; e.x = Math.random() * W; } }
+  if (frameN % 4 === 0) part(6 + Math.random() * 8, 230, (Math.random() - .5) * .3, -.6 - Math.random() * .6, 25, Math.random() < .5 ? '#ffd23f' : '#ff5a1a', 1, 0);
+  if (--M.blink < -200) M.blink = 8;
+
+  if (state === 'title') {
+    updMagmo(); updBoulders(); updFires();
+    if (startPressed) newGame();
+  } else if (state === 'ready') {
+    if (--st <= 0) state = 'play';
+  } else if (state === 'play' && !paused) {
+    updMagmo(); updPlayer(); updBoulders(); updFires(); checkHits();
+    if (state === 'play') {
+      if (++bonusTick >= 120) { bonusTick = 0; bonus = Math.max(0, bonus - 100); if (bonus === 0) die(); }
+      if (P.st === 'ground' && P.plat === 6) { state = 'win'; st = 220; SFX.win(); addScore(bonus, P.x, P.y - 24); flash = 4; }
+    }
+  } else if (state === 'dying') {
+    if (--st <= 0) { lives--; if (lives <= 0) { saveHi(); state = 'gameover'; st = 90; } else resetRound(); }
+  } else if (state === 'win') {
+    if (frameN % 3 === 0) part(176 + (Math.random() - .5) * 30, 28 + (Math.random() - .5) * 16, (Math.random() - .5) * .6, -Math.random(), 30, Math.random() < .5 ? '#9ff4ff' : '#ffd23f', 1, .02);
+    if (--st <= 0) { level++; resetRound(); }
+  } else if (state === 'gameover') {
+    if (st > 0) st--; else if (startPressed) { state = 'title'; BS = []; FS = []; }
+  }
+
+  if (!paused) {
+    for (const p of PARTS) { p.x += p.vx; p.y += p.vy; p.vy += p.g; p.life--; }
+    PARTS = PARTS.filter(p => p.life > 0);
+    for (const p of POPS) { p.y -= .3; p.t--; }
+    POPS = POPS.filter(p => p.t > 0);
+  }
+  if (shake > 0) { shake *= .85; if (shake < .3) shake = 0; }
+  jumpPressed = false; startPressed = false;
+}
+
+// ================================================================ DISEGNO
+const pad6 = n => String(n).padStart(6, '0');
+const pulse = (spd, ph = 0) => .5 + .5 * Math.sin(frameN * spd + ph);
+
+function drawLava() {
+  for (const path of LAVA_PATHS) path.forEach(([x, y], i) => {
+    const ph = ((i - frameN * .35) % 12 + 12) % 12;
+    ctx.fillStyle = ph < 2 ? '#ffe14a' : ph < 5 ? '#ff7a1a' : '#a8301a';
+    ctx.fillRect(x, y, 2, 1);
+  });
+}
+
+function drawGlows() {
+  ctx.globalCompositeOperation = 'lighter';
+  glow(GLOW_BIG, 128, 104, .5 + .25 * pulse(.05));            // cratere
+  glow(GLOW_BIG, 10, 232, .7 + .3 * pulse(.12));              // calderone
+  glow(GLOW_C, 176, 28, .7 + .3 * pulse(.08));                // gemma
+  glow(GLOW_O, 26, 44, .6 + .4 * pulse(.1));                  // petto di Magmo
+  if (M.ph === 'lift') glow(GLOW_O, 26, 27, .9);
+  for (const b of BS) glow(GLOW_O, b.x, b.y - 5, .55);
+  for (const f of FS) { glow(GLOW_Y, f.x, f.y - 4, .8); glow(GLOW_O, f.x, f.y - 4, .7); }
+  if (P.hammer > 0 && state !== 'title') glow(GLOW_C, P.x, P.y - 10, .25 + .15 * pulse(.3));
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function drawMagmo() {
+  const bob = M.ph === 'idle' ? ((frameN >> 4) & 1) : 0, x = 16, y = 32 + bob;
+  ctx.fillStyle = '#5e4a63';
+  if (M.ph === 'lift') {
+    ctx.fillRect(x - 2, y - 8, 3, 14); ctx.fillRect(x + 19, y - 8, 3, 14);
+    ctx.fillStyle = '#8a7590'; ctx.fillRect(x - 2, y - 8, 1, 14); ctx.fillRect(x + 19, y - 8, 1, 14);
+    spr(BOULD[(frameN >> 2) & 7], x + 5, y - 11);
+  } else if (M.ph === 'throw') {
+    ctx.fillRect(x - 2, y + 10, 3, 8); ctx.fillRect(x + 19, y + 9, 10, 3);
+  } else {
+    ctx.fillRect(x - 2, y + 10, 3, 9); ctx.fillRect(x + 19, y + 10, 3, 9);
+  }
+  spr(MAGMO, x, y);
+  // crepe di lava che pulsano
+  ctx.globalAlpha = pulse(.09); ctx.fillStyle = '#ffe14a';
+  for (const [i, j] of MAGMO_LAVA) ctx.fillRect(x + i, y + j, 1, 1);
+  ctx.globalAlpha = 1;
+  // occhi: battito di ciglia, e bianchi di rabbia quando lancia
+  if (M.blink > 0) { ctx.fillStyle = '#2a1d33'; for (const [i, j] of MAGMO_EYES) ctx.fillRect(x + i, y + j, 1, 1); }
+  else if (M.ph !== 'idle' && (frameN & 4)) { ctx.fillStyle = '#ffffff'; for (const [i, j] of MAGMO_EYES) ctx.fillRect(x + i, y + j, 1, 1); }
+}
+
+function drawGem() {
+  const x = 176, y = 23 + ((frameN >> 5) & 1);
+  const rows = [2, 4, 6, 8, 8, 6, 4, 2];
+  rows.forEach((w, j) => {
+    ctx.fillStyle = j < 2 ? '#e6fdff' : j < 4 ? '#5af0ff' : j < 6 ? '#2fb8e8' : '#2a7fc6';
+    ctx.fillRect(x - w / 2, y + j, w, 1);
+  });
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(x - 2, y + 2, 1, 1); ctx.fillRect(x - 1, y + 1, 1, 1);
+  const s = (frameN >> 3) % 6;
+  ctx.fillStyle = '#fffbe0';
+  if (s === 0) { ctx.fillRect(x + 5, y - 3, 1, 3); ctx.fillRect(x + 4, y - 2, 3, 1); }
+  if (s === 3) { ctx.fillRect(x - 6, y + 5, 1, 3); ctx.fillRect(x - 7, y + 6, 3, 1); }
+}
+
+function drawCauldron() {
+  const y = 232;
+  ctx.fillStyle = '#2a1d33'; ctx.fillRect(1, y, 18, 13);
+  ctx.fillStyle = '#4a3b52'; ctx.fillRect(2, y + 2, 16, 10);
+  ctx.fillStyle = '#6b5a70'; ctx.fillRect(2, y + 2, 1, 10); ctx.fillRect(4, y + 5, 12, 1);
+  ctx.fillStyle = '#ff5a1a'; ctx.fillRect(2, y, 16, 2);
+  ctx.fillStyle = '#ffd23f'; for (let i = 0; i < 4; i++) ctx.fillRect(3 + i * 4 + ((frameN >> 3) & 1), y - 1 - ((frameN >> 2) + i) % 3, 2, 2);
+}
+
+function drawPlayer() {
+  const x = P.x - 5, y = P.y - 14, flip = P.face < 0;
+  if (state === 'dying') {
+    if (st > 110) { if (frameN & 4) spr(PIP.stand, x, y, flip); return; }
+    ctx.save(); ctx.translate(Math.round(P.x), Math.round(P.y - 7));
+    ctx.rotate(st > 40 ? ((frameN >> 3) % 4) * Math.PI / 2 : Math.PI / 2);
+    ctx.drawImage(PIP.stand, -5, -7); ctx.restore();
+    if (st <= 40) for (let i = 0; i < 3; i++) {
+      const a = frameN * .08 + i * 2.1; ctx.fillStyle = '#ffe14a';
+      ctx.fillRect(Math.round(P.x + Math.cos(a) * 7), Math.round(P.y - 14 + Math.sin(a) * 2), 1, 1);
+    }
+    return;
+  }
+  // ombra
+  if (P.st !== 'air') { ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.fillRect(Math.round(P.x) - 4, Math.round(P.y) - 1, 8, 1); }
+  let img = PIP.stand;
+  if (P.st === 'ladder') { spr(PIP.climb, x, y, (P.anim | 0) % 2 === 1); return; }
+  if (P.st === 'air') img = PIP.jump;
+  else if (P.vx) img = (P.anim | 0) % 2 ? PIP.walkA : PIP.walkB;
+  if (P.hammer > 0 && (P.hammer > 120 || (frameN & 4))) {
+    if ((frameN >> 3) & 1) spr(PICK, P.x - 4, P.y - 23, flip);
+    else spr(PICK, P.x + P.face * 7 - 4, P.y - 12, flip);
+  }
+  spr(img, x, y, flip);
+}
+
+function drawHUD() {
+  ctx.fillStyle = '#07030c'; ctx.fillRect(0, 0, W, 17);
+  ctx.fillStyle = '#ff6a1a'; ctx.fillRect(0, 17, W, 1);
+  ctx.fillStyle = '#7a2414'; ctx.fillRect(0, 16, W, 1);
+  txt('PUNTI', 4, 2, '#ff9a4a'); txt(pad6(score), 4, 9, '#ffffff');
+  txt('RECORD', W / 2, 2, '#ff9a4a', 1, 'center'); txt(pad6(Math.max(hi, score)), W / 2, 9, '#ffffff', 1, 'center');
+  txt('LIV ' + level, W - 4, 2, '#ff9a4a', 1, 'right');
+  for (let i = 0; i < Math.min(lives, 6); i++) spr(LIFE_ICON, W - 9 - i * 7, 10);
+  // riquadro bonus
+  ctx.fillStyle = '#62d2ff'; ctx.fillRect(206, 21, 46, 15); ctx.fillStyle = '#07030c'; ctx.fillRect(207, 22, 44, 13);
+  txt('BONUS', 229, 23, '#62d2ff', 1, 'center');
+  txt(bonus, 229, 29, bonus <= 1000 && (frameN & 16) ? '#ff4040' : '#ffffff', 1, 'center');
+  const flags = (muted ? 'AUDIO OFF' : '') + (!muted && !musicOn ? 'MUSICA OFF' : '');
+  if (flags) txt(flags, W - 3, 249, '#8a7590', 1, 'right');
+}
+
+function overlay(a) { ctx.fillStyle = `rgba(7,3,12,${a})`; ctx.fillRect(0, 18, W, H - 18); }
+function panel(x, y, w, h) {
+  ctx.fillStyle = 'rgba(10,4,16,.85)'; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = '#ff6a1a'; ctx.fillRect(x, y, w, 1); ctx.fillRect(x, y + h - 1, w, 1); ctx.fillRect(x, y, 1, h); ctx.fillRect(x + w - 1, y, 1, h);
+  ctx.fillStyle = '#ffd23f'; ctx.fillRect(x, y, 2, 2); ctx.fillRect(x + w - 2, y, 2, 2); ctx.fillRect(x, y + h - 2, 2, 2); ctx.fillRect(x + w - 2, y + h - 2, 2, 2);
+}
+
+function draw() {
+  if (state === 'cast') { drawCast(); return; }
+  ctx.save();
+  if (shake) ctx.translate(Math.round((Math.random() - .5) * shake), Math.round((Math.random() - .5) * shake));
+  ctx.drawImage(BG, 0, 0);
+  drawLava();
+  for (const e of EMBERS) { ctx.globalAlpha = .3 + e.s; ctx.fillStyle = e.s > .4 ? '#ffd23f' : '#ff7a2a'; ctx.fillRect(e.x | 0, e.y | 0, 1, 1); }
+  ctx.globalAlpha = 1;
+  ctx.drawImage(STRUCT, 0, 0);
+  drawGlows();
+
+  drawCauldron(); drawGem(); drawMagmo();
+  if (state !== 'title') for (const it of ITEMS) if (!it.taken) {
+    const by = it.y + ((frameN >> 4) & 1);
+    ctx.globalCompositeOperation = 'lighter'; glow(GLOW_C, it.x, by + 4, .35 + .2 * pulse(.15)); ctx.globalCompositeOperation = 'source-over';
+    spr(PICK, it.x - 4, by, false);
+  }
+  for (const b of BS) spr(BOULD[((Math.floor(b.rot) % 8) + 8) % 8], b.x - 5, b.y - 10);
+  for (const f of FS) spr(FIRE[(f.anim | 0) & 1], f.x - 4, f.y - 8, ((f.anim * .5) | 0) & 1);
+  if (state !== 'title') drawPlayer();
+  for (const p of PARTS) { ctx.globalAlpha = Math.min(1, p.life / p.max * 1.6); ctx.fillStyle = p.col; ctx.fillRect(p.x | 0, p.y | 0, p.sz, p.sz); }
+  ctx.globalAlpha = 1;
+  for (const p of POPS) txtS(p.s, p.x, p.y, '#ffe14a', 1, 'center');
+  ctx.restore();
+  drawHUD();
+
+  if (state === 'title') {
+    overlay(.45);
+    txtO('LA TORRE', W / 2, 40, FIRE_GRAD, 3, 'center');
+    txtO('DI MAGMO', W / 2, 62, FIRE_GRAD, 3, 'center');
+    txt('SCALA LA TORRE DEL VULCANO', W / 2, 88, '#ffd9b0', 1, 'center');
+    txt('E CONQUISTA LA GEMMA DI FUOCO!', W / 2, 96, '#ffd9b0', 1, 'center');
+    panel(26, 110, 204, 62);
+    txt('FRECCE / WASD:  MUOVI E SCALE', W / 2, 117, '#62d2ff', 1, 'center');
+    txt('SPAZIO:  SALTA', W / 2, 125, '#62d2ff', 1, 'center');
+    txt('SALTA I MASSI +100', W / 2, 137, '#ffd23f', 1, 'center');
+    txt('PICCONE: SPACCA MASSI E FUOCHI', W / 2, 145, '#ffd23f', 1, 'center');
+    txt('P PAUSA  M AUDIO  N MUSICA  C TV', W / 2, 159, '#8a7590', 1, 'center');
+    if ((frameN >> 5) & 1) txtO(isTouch ? 'TOCCA PER GIOCARE' : 'PREMI INVIO PER GIOCARE', W / 2, 186, '#ffffff', 1, 'center');
+    txt('RECORD ' + pad6(hi), W / 2, 206, '#ff9a4a', 1, 'center');
+  } else if (state === 'ready') {
+    panel(58, 96, 140, 44);
+    txtO('LIVELLO ' + level, W / 2, 104, FIRE_GRAD, 2, 'center');
+    txtO(st > 35 ? 'PRONTI...' : 'VIA!', W / 2, 124, st > 35 ? '#ffffff' : '#ffd23f', 1, 'center');
+  } else if (state === 'win') {
+    overlay(.35);
+    panel(28, 92, 200, 56);
+    txtO('TORRE CONQUISTATA!', W / 2, 100, ICE_GRAD, 2, 'center');
+    txtO('BONUS +' + bonus, W / 2, 122, '#ffd23f', 1, 'center');
+    txtO('PREPARATI AL LIVELLO ' + (level + 1), W / 2, 134, '#ffffff', 1, 'center');
+  } else if (state === 'gameover') {
+    overlay(.6);
+    txtO('GAME OVER', W / 2, 92, ['#ffb0a0', '#ff6a5a', '#ff4040', '#c2261f', '#8e1a14'], 3, 'center');
+    txtO('PUNTI ' + pad6(score), W / 2, 124, '#ffffff', 1, 'center');
+    if (score >= hi && score > 0) txtO('NUOVO RECORD!', W / 2, 136, '#ffd23f', 1, 'center');
+    if (st <= 0 && (frameN >> 5) & 1) txt(isTouch ? 'TOCCA PER CONTINUARE' : 'PREMI INVIO', W / 2, 160, '#ffd9b0', 1, 'center');
+  } else if (paused && state === 'play') {
+    overlay(.55);
+    txtO('PAUSA', W / 2, 106, FIRE_GRAD, 3, 'center');
+    txt(isTouch ? 'TOCCA PER RIPRENDERE' : 'PREMI P PER RIPRENDERE', W / 2, 134, '#ffd9b0', 1, 'center');
+  }
+  if (flash > 0) { ctx.fillStyle = `rgba(255,240,220,${flash / 10})`; ctx.fillRect(0, 0, W, H); }
+}
+
+// ================================================================ MODALITA' SCREENSHOT (per il README)
+// Uso: index.html#shot=title | play | hammer | win | cast
+let GOD = false;
+const GEM = mk(["...aa...","..aaaa..",".cccccc.","cccccccc","bbbbbbbb",".bbbbbb.","..dddd..","...dd..."],
+               { a:'#e6fdff', c:'#5af0ff', b:'#2fb8e8', d:'#2a7fc6' });
+function drawCast() {
+  ctx.drawImage(BG, 0, 0); drawLava(); overlay(.55);
+  txtO('PERSONAGGI', W / 2, 8, FIRE_GRAD, 2, 'center');
+  const cards = [
+    [PIP.stand, 3, 'PIP', 'IL MINATORE: SEI TU!', GLOW_Y],
+    [MAGMO, 2, 'MAGMO', 'GOLEM DI LAVA', GLOW_O],
+    [FIRE[0], 4, 'SPIRITO DI FUOCO', 'NASCE DALLA LAVA', GLOW_O],
+    [BOULD[1], 3, 'MASSO INFUOCATO', 'SALTALO: +100', GLOW_O],
+    [PICK, 4, 'PICCONE', 'SPACCA TUTTO!', GLOW_C],
+    [GEM, 4, 'GEMMA DI FUOCO', 'IL TRAGUARDO', GLOW_C],
+  ];
+  cards.forEach(([img, s, name, desc, gl], i) => {
+    const cx = 8 + (i % 2) * 122, cy = 30 + ((i / 2) | 0) * 74;
+    panel(cx, cy, 118, 70);
+    const w = img.width * s, h = img.height * s, x = cx + 59 - w / 2, y = cy + 46 - h;
+    ctx.globalCompositeOperation = 'lighter'; glow(gl, cx + 59, cy + 46 - h / 2, .6); ctx.globalCompositeOperation = 'source-over';
+    ctx.imageSmoothingEnabled = false; ctx.drawImage(img, Math.round(x), Math.round(y), w, h);
+    txtO(name, cx + 59, cy + 52, '#ffd23f', 1, 'center');
+    txt(desc, cx + 59, cy + 61, '#62d2ff', 1, 'center');
+  });
+}
+function setupShot(m) {
+  wrap.classList.add('nocrt'); GOD = true;
+  if (m === 'title') return;
+  if (m === 'cast') { state = 'cast'; return; }
+  newGame(); state = 'play'; st = 0;
+  const mkB = (x, plat, dir) => ({ x, y: surf(PL[plat], x), plat, dir, st: 'roll', rot: x, jumped: false, from: plat });
+  if (m === 'play' || m === 'hammer') {
+    Object.assign(P, { x: 118, y: surf(PL[2], 118), plat: 2, st: 'ground', face: 1, hammer: m === 'hammer' ? 5000 : 0 });
+    BS.push(mkB(196, 3, -1), mkB(60, 4, 1), mkB(170, 1, -1));
+    FS.push({ x: 80, y: surf(PL[1], 80), st: 'walk', dir: 1, plat: 1, anim: 0, cd: 99999 });
+    score = m === 'hammer' ? 4700 : 2400; ITEMS[0].taken = m === 'hammer';
+    M.t = 20;
+  }
+  if (m === 'win') {
+    Object.assign(P, { x: 172, y: 36, plat: 6, st: 'ground', face: 1 }); score = 12850; level = 1;
+    state = 'win'; st = 99999;
+  }
+}
+const SHOT = (location.hash.match(/shot=(\w+)/) || [])[1];
+
+// ================================================================ LOOP (timestep fisso)
+let last = performance.now(), acc = 0;
+const DT = 1000 / 60;
+function frame(t) {
+  acc += Math.min(100, t - last); last = t;
+  while (acc >= DT) { step(); acc -= DT; }
+  draw();
+  requestAnimationFrame(frame);
+}
+Object.assign(P, { x: 236, y: surf(PL[0], 236), plat: 0, st: 'ground', face: -1, anim: 0, hammer: 0 });
+if (SHOT) setupShot(SHOT);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
